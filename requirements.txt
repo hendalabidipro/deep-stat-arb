@@ -7,3 +7,4 @@ pyyaml
 matplotlib
 tqdm
 pandas-datareader
+yfinance
