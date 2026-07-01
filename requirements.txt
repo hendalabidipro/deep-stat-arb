@@ -1,0 +1,9 @@
+numpy
+pandas
+scipy
+scikit-learn
+statsmodels
+pyyaml
+matplotlib
+tqdm
+pandas-datareader
