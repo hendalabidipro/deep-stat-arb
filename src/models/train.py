@@ -6,7 +6,8 @@ Key design decisions:
 1. All splits are CHRONOLOGICAL — future cannot inform the past
 2. Batching by consecutive 125-day blocks — matches paper Appendix B.D
 3. Sharpe loss groups by day — economically correct objective
-4. Gradient clipping — prevents model collapse
+4. Vectorized batch building — fast numpy operations, no Python loops
+5. Gradient clipping — prevents model collapse
 
 Split:
     60% train   → model learns from this
@@ -27,9 +28,9 @@ from src.models.cnn_transformer import CNNTransformer
 def get_device() -> str:
     """
     Detects the best available device.
-    MPS = Apple Silicon GPU (M1/M2/M3)
+    MPS  = Apple Silicon GPU (M1/M2/M3)
     CUDA = NVIDIA GPU
-    CPU = fallback
+    CPU  = fallback
     """
     if torch.backends.mps.is_available():
         print("Device: Apple MPS GPU")
@@ -48,85 +49,86 @@ def make_day_batches(
         shuffle: bool = False,
 ) -> list:
     """
-    Groups dataset samples into consecutive day blocks.
-    Each block contains ALL stocks for a consecutive window of days.
+    Builds consecutive 125-day batches using vectorized numpy operations.
+    Matches paper Appendix B.D batching strategy exactly.
 
-    This matches the paper's batching strategy exactly (Appendix B.D):
-    "Each batch contains the returns and residuals for all the stocks
-    in a subwindow of 125 days of the original training window,
-    with the subwindows being consecutive and non-overlapping."
+    Paper quote:
+        "Each batch contains the returns and residuals for all the stocks
+        in a subwindow of 125 days of the original training window,
+        with the subwindows being consecutive and non-overlapping."
 
-    Why this matters:
-        - Each batch spans 125 unique days
-        - Sharpe loss computed across 125 daily returns — always stable
-        - Preserves time-series structure within each batch
-        - Random batching breaks temporal structure and causes NaN loss
+    Why vectorized (not Python loops):
+        57,000 samples per batch × Python loop = ~10 min per epoch
+        57,000 samples per batch × numpy       = ~seconds per epoch
+        Same result, 100x faster.
 
     Parameters
     ----------
-    dataset       : ResidualWindowDataset
-    days_per_batch: number of consecutive days per batch (paper uses 125)
-    shuffle       : shuffle the order of batches (not individual samples)
-                    use True for training, False for validation
+    dataset        : ResidualWindowDataset
+    days_per_batch : consecutive days per batch, paper uses 125
+    shuffle        : shuffle block ORDER (not individual samples)
+                     use True for training, False for validation
 
     Returns
     -------
-    list of (windows, targets, t_idx, n_idx) tuples — one per batch
+    list of (windows, targets, t_idx, n_idx) tensors — one per batch
     """
-    # group sample indices by day
-    day_to_indices = defaultdict(list)
-    for i, (t, n) in enumerate(dataset.samples):
-        day_to_indices[t].append(i)
+    # get all valid (t, n) pairs as numpy arrays — no loop needed
+    samples = np.array(dataset.samples)   # shape (n_samples, 2)
+    t_all   = samples[:, 0]               # all day indices
+    n_all   = samples[:, 1]               # all stock indices
 
-    # sort days chronologically
-    sorted_days = sorted(day_to_indices.keys())
+    L = dataset.lookback
+    T = dataset.cum_vals.shape[0]
+
+    # build ALL windows at once using numpy fancy indexing
+    # for each sample i: window = cum_vals[t_all[i]-L : t_all[i], n_all[i]]
+    # window_indices shape: (n_samples, lookback)
+    window_indices = (
+        t_all[:, None] - L + np.arange(L)[None, :]
+    )
+    window_indices = np.clip(window_indices, 0, T - 1)
+
+    # extract all windows simultaneously — one numpy operation
+    all_windows = dataset.cum_vals[window_indices, n_all[:, None]]
+    # shape: (n_samples, lookback)
+
+    # extract all targets simultaneously
+    all_targets = dataset.ret_vals[t_all, n_all]
+    # shape: (n_samples,)
+
+    # split days into consecutive blocks of days_per_batch
+    sorted_days = np.sort(np.unique(t_all))
     total_days  = len(sorted_days)
 
-    # split into consecutive blocks of days_per_batch
-    day_blocks = []
-    for start in range(0, total_days, days_per_batch):
-        block_days = sorted_days[start: start + days_per_batch]
-        day_blocks.append(block_days)
+    day_blocks = [
+        sorted_days[i: i + days_per_batch]
+        for i in range(0, total_days, days_per_batch)
+    ]
 
-    # optionally shuffle block order (not individual samples)
+    # optionally shuffle block order (for training variety)
     if shuffle:
         import random
         random.shuffle(day_blocks)
 
+    # build one tensor tuple per block
     batches = []
     for block_days in day_blocks:
-        # collect all sample indices for days in this block
-        block_indices = []
-        for day in block_days:
-            block_indices.extend(day_to_indices[day])
+        # which samples belong to this day block
+        mask = np.isin(t_all, block_days)
 
-        if len(block_indices) == 0:
+        if mask.sum() == 0:
             continue
 
-        # build tensors for this batch
-        windows_list = []
-        targets_list = []
-        t_idx_list   = []
-        n_idx_list   = []
-
-        for idx in block_indices:
-            t, n = dataset.samples[idx]
-            window = dataset.cum_vals[t - dataset.lookback: t, n]
-            target = dataset.ret_vals[t, n]
-            windows_list.append(window)
-            targets_list.append(target)
-            t_idx_list.append(t)
-            n_idx_list.append(n)
-
         batches.append((
-            torch.tensor(np.array(windows_list), dtype=torch.float32),
-            torch.tensor(np.array(targets_list), dtype=torch.float32),
-            torch.tensor(t_idx_list,             dtype=torch.long),
-            torch.tensor(n_idx_list,             dtype=torch.long),
+            torch.tensor(all_windows[mask], dtype=torch.float32),
+            torch.tensor(all_targets[mask], dtype=torch.float32),
+            torch.tensor(t_all[mask],       dtype=torch.long),
+            torch.tensor(n_all[mask],       dtype=torch.long),
         ))
 
     print(f"  {len(batches)} batches of ~{days_per_batch} days "
-          f"(~{len(batches[0][0])} samples per batch)")
+          f"(~{len(batches[0][0]):,} samples per batch)")
     return batches
 
 
@@ -150,11 +152,11 @@ def train_model(
     ----------
     train_residuals : DataFrame — residuals for training period only
     val_residuals   : DataFrame — residuals for validation period only
-    model           : the PyTorch model to train
+    model           : PyTorch model to train
     device          : "mps", "cuda", or "cpu"
-    model_name      : string label for print statements
+    model_name      : label for print statements
     lookback        : window size, paper uses 30
-    n_epochs        : number of passes through training data
+    n_epochs        : passes through training data, paper uses 100
     days_per_batch  : consecutive days per batch, paper uses 125
     lr              : learning rate for Adam optimizer
     save_path       : where to save the best model checkpoint
@@ -166,7 +168,7 @@ def train_model(
     train_dataset = ResidualWindowDataset(train_residuals, lookback=lookback)
     val_dataset   = ResidualWindowDataset(val_residuals,   lookback=lookback)
 
-    # build day-based batches — matches paper exactly
+    # build vectorized day-based batches
     print(f"\nBuilding training batches...")
     train_batches = make_day_batches(
         train_dataset, days_per_batch=days_per_batch, shuffle=True
@@ -193,18 +195,20 @@ def train_model(
         epoch_train_losses = []
 
         for windows, targets, t_idx, n_idx in train_batches:
-            # move to device
+            # move data to device
             windows = windows.to(device)
             targets = targets.to(device)
             t_idx   = t_idx.to(device)
 
             optimizer.zero_grad()
             weights = model(windows)
-            loss = sharpe_loss(weights, targets, t_idx)
+            loss    = sharpe_loss(weights, targets, t_idx)
             loss.backward()
 
             # gradient clipping — prevents model collapse
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), max_norm=1.0
+            )
 
             optimizer.step()
             epoch_train_losses.append(loss.item())
@@ -220,7 +224,7 @@ def train_model(
                 t_idx   = t_idx.to(device)
 
                 weights = model(windows)
-                loss = sharpe_loss(weights, targets, t_idx)
+                loss    = sharpe_loss(weights, targets, t_idx)
                 epoch_val_losses.append(loss.item())
 
         train_loss = np.mean(epoch_train_losses)
@@ -228,7 +232,7 @@ def train_model(
         train_losses.append(train_loss)
         val_losses.append(val_loss)
 
-        # save best model based on validation loss only
+        # save best model — based on validation loss only
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             torch.save(model.state_dict(), save_path)
@@ -236,7 +240,7 @@ def train_model(
         if (epoch + 1) % 10 == 0:
             print(f"Epoch {epoch+1:3d}/{n_epochs} | "
                   f"Train loss: {train_loss:.4f} | "
-                  f"Val loss: {val_loss:.4f}")
+                  f"Val loss  : {val_loss:.4f}")
 
     # load the best checkpoint
     model.load_state_dict(torch.load(save_path))
@@ -313,8 +317,11 @@ def sanity_check(
 ):
     """
     Checks whether model weights are suspiciously one-sided.
-    Healthy long-short strategy: ~50% long, ~50% short.
-    Healthy win rate: ~50-60% positive days.
+
+    Healthy long-short strategy:
+        % long       ≈ 50%      (not always long or always short)
+        % short      ≈ 50%
+        % pos days   ≈ 50-60%   (not winning 80%+ of days)
     """
     dataset = ResidualWindowDataset(test_residuals, lookback=lookback)
     batches = make_day_batches(dataset, days_per_batch=125, shuffle=False)
@@ -332,13 +339,15 @@ def sanity_check(
     print(f"\n========== SANITY CHECK: {model_name} ==========")
     print(f"Weights — mean    : {all_w.mean():.4f}  (healthy: near 0)")
     print(f"Weights — std     : {all_w.std():.4f}")
-    print(f"Weights — % long  : {(all_w > 0).mean():.1%}  (healthy: ~50%)")
-    print(f"Weights — % short : {(all_w < 0).mean():.1%}  (healthy: ~50%)")
-    print(f"\nDaily returns — mean    : {daily_returns.mean():.6f}")
-    print(f"Daily returns — std     : {daily_returns.std():.6f}")
-    print(f"Daily returns — min     : {daily_returns.min():.6f}")
-    print(f"Daily returns — max     : {daily_returns.max():.6f}")
-    print(f"Daily returns — % pos   : {(daily_returns > 0).mean():.1%}  "
+    print(f"Weights — % long  : {(all_w > 0).mean():.1%}  "
+          f"(healthy: ~50%)")
+    print(f"Weights — % short : {(all_w < 0).mean():.1%}  "
+          f"(healthy: ~50%)")
+    print(f"\nDaily returns — mean  : {daily_returns.mean():.6f}")
+    print(f"Daily returns — std   : {daily_returns.std():.6f}")
+    print(f"Daily returns — min   : {daily_returns.min():.6f}")
+    print(f"Daily returns — max   : {daily_returns.max():.6f}")
+    print(f"Daily returns — % pos : {(daily_returns > 0).mean():.1%}  "
           f"(healthy: ~50-60%)")
 
 
@@ -381,11 +390,14 @@ if __name__ == "__main__":
     test_resid  = residuals.iloc[t_val:]
 
     print(f"Train : {len(train_resid)} days "
-          f"({train_resid.index[0].date()} to {train_resid.index[-1].date()})")
+          f"({train_resid.index[0].date()} to "
+          f"{train_resid.index[-1].date()})")
     print(f"Val   : {len(val_resid)} days "
-          f"({val_resid.index[0].date()} to {val_resid.index[-1].date()})")
+          f"({val_resid.index[0].date()} to "
+          f"{val_resid.index[-1].date()})")
     print(f"Test  : {len(test_resid)} days "
-          f"({test_resid.index[0].date()} to {test_resid.index[-1].date()})")
+          f"({test_resid.index[0].date()} to "
+          f"{test_resid.index[-1].date()})")
 
     # ================================
     # MODEL 1 — Fourier + FFN
@@ -411,8 +423,10 @@ if __name__ == "__main__":
         model_name="Fourier+FFN",
         lookback=30,
     )
-    fourier_sharpe = (fourier_returns.mean() * 252 /
-                      (fourier_returns.std() * np.sqrt(252)))
+    fourier_sharpe = (
+        fourier_returns.mean() * 252 /
+        (fourier_returns.std() * np.sqrt(252))
+    )
 
     sanity_check(
         fourier_model, test_resid, fourier_returns,
@@ -443,8 +457,10 @@ if __name__ == "__main__":
         model_name="CNN+Transformer",
         lookback=30,
     )
-    cnn_sharpe = (cnn_returns.mean() * 252 /
-                  (cnn_returns.std() * np.sqrt(252)))
+    cnn_sharpe = (
+        cnn_returns.mean() * 252 /
+        (cnn_returns.std() * np.sqrt(252))
+    )
 
     sanity_check(
         cnn_model, test_resid, cnn_returns,
@@ -466,8 +482,12 @@ if __name__ == "__main__":
     ]
     print_report(
         results,
-        train_period=f"{train_resid.index[0].date()} to "
-                     f"{train_resid.index[-1].date()}",
-        test_period=f"{test_resid.index[0].date()} to "
-                    f"{test_resid.index[-1].date()}",
+        train_period=(
+            f"{train_resid.index[0].date()} to "
+            f"{train_resid.index[-1].date()}"
+        ),
+        test_period=(
+            f"{test_resid.index[0].date()} to "
+            f"{test_resid.index[-1].date()}"
+        ),
     )

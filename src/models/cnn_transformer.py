@@ -1,6 +1,5 @@
 """
-CNN + Transformer model — Section II.D.3 and Appendix B.C of
-Guijarro-Ordonez, Pelger & Zanotti (2022).
+CNN + Transformer model
 
 Architecture:
     1. CNN (2 layers, D=8 filters, Dsize=2)
