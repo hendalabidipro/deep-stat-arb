@@ -8,6 +8,7 @@ Key design decisions:
 3. Sharpe loss groups by day — economically correct objective
 4. Vectorized batch building — fast numpy operations, no Python loops
 5. Gradient clipping — prevents model collapse
+6. Fourier runs on MPS (fast), CNN runs on CPU (avoids MPS memory cap)
 
 Split:
     60% train   → model learns from this
@@ -18,7 +19,6 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import torch
-from collections import defaultdict
 
 from src.models.dataset import ResidualWindowDataset
 from src.models.fourier_ffn import FourierFFN, sharpe_loss
@@ -49,55 +49,30 @@ def make_day_batches(
         shuffle: bool = False,
 ) -> list:
     """
-    Builds consecutive 125-day batches using vectorized numpy operations.
-    Matches paper Appendix B.D batching strategy exactly.
+    Builds consecutive day-block batches using vectorized numpy.
+    Matches paper Appendix B.D exactly.
 
-    Paper quote:
+    Paper:
         "Each batch contains the returns and residuals for all the stocks
         in a subwindow of 125 days of the original training window,
         with the subwindows being consecutive and non-overlapping."
-
-    Why vectorized (not Python loops):
-        57,000 samples per batch × Python loop = ~10 min per epoch
-        57,000 samples per batch × numpy       = ~seconds per epoch
-        Same result, 100x faster.
-
-    Parameters
-    ----------
-    dataset        : ResidualWindowDataset
-    days_per_batch : consecutive days per batch, paper uses 125
-    shuffle        : shuffle block ORDER (not individual samples)
-                     use True for training, False for validation
-
-    Returns
-    -------
-    list of (windows, targets, t_idx, n_idx) tensors — one per batch
     """
-    # get all valid (t, n) pairs as numpy arrays — no loop needed
-    samples = np.array(dataset.samples)   # shape (n_samples, 2)
-    t_all   = samples[:, 0]               # all day indices
-    n_all   = samples[:, 1]               # all stock indices
+    samples = np.array(dataset.samples)
+    t_all   = samples[:, 0]
+    n_all   = samples[:, 1]
 
     L = dataset.lookback
     T = dataset.cum_vals.shape[0]
 
-    # build ALL windows at once using numpy fancy indexing
-    # for each sample i: window = cum_vals[t_all[i]-L : t_all[i], n_all[i]]
-    # window_indices shape: (n_samples, lookback)
+    # build all windows at once — one numpy operation, no loop
     window_indices = (
         t_all[:, None] - L + np.arange(L)[None, :]
     )
     window_indices = np.clip(window_indices, 0, T - 1)
 
-    # extract all windows simultaneously — one numpy operation
     all_windows = dataset.cum_vals[window_indices, n_all[:, None]]
-    # shape: (n_samples, lookback)
-
-    # extract all targets simultaneously
     all_targets = dataset.ret_vals[t_all, n_all]
-    # shape: (n_samples,)
 
-    # split days into consecutive blocks of days_per_batch
     sorted_days = np.sort(np.unique(t_all))
     total_days  = len(sorted_days)
 
@@ -106,20 +81,15 @@ def make_day_batches(
         for i in range(0, total_days, days_per_batch)
     ]
 
-    # optionally shuffle block order (for training variety)
     if shuffle:
         import random
         random.shuffle(day_blocks)
 
-    # build one tensor tuple per block
     batches = []
     for block_days in day_blocks:
-        # which samples belong to this day block
         mask = np.isin(t_all, block_days)
-
         if mask.sum() == 0:
             continue
-
         batches.append((
             torch.tensor(all_windows[mask], dtype=torch.float32),
             torch.tensor(all_targets[mask], dtype=torch.float32),
@@ -147,28 +117,12 @@ def train_model(
     """
     Trains any model that takes (batch, lookback) → (batch,).
     Works for both FourierFFN and CNNTransformer.
-
-    Parameters
-    ----------
-    train_residuals : DataFrame — residuals for training period only
-    val_residuals   : DataFrame — residuals for validation period only
-    model           : PyTorch model to train
-    device          : "mps", "cuda", or "cpu"
-    model_name      : label for print statements
-    lookback        : window size, paper uses 30
-    n_epochs        : passes through training data, paper uses 100
-    days_per_batch  : consecutive days per batch, paper uses 125
-    lr              : learning rate for Adam optimizer
-    save_path       : where to save the best model checkpoint
     """
-    # move model to device
     model = model.to(device)
 
-    # build datasets
     train_dataset = ResidualWindowDataset(train_residuals, lookback=lookback)
     val_dataset   = ResidualWindowDataset(val_residuals,   lookback=lookback)
 
-    # build vectorized day-based batches
     print(f"\nBuilding training batches...")
     train_batches = make_day_batches(
         train_dataset, days_per_batch=days_per_batch, shuffle=True
@@ -195,7 +149,6 @@ def train_model(
         epoch_train_losses = []
 
         for windows, targets, t_idx, n_idx in train_batches:
-            # move data to device
             windows = windows.to(device)
             targets = targets.to(device)
             t_idx   = t_idx.to(device)
@@ -205,11 +158,9 @@ def train_model(
             loss    = sharpe_loss(weights, targets, t_idx)
             loss.backward()
 
-            # gradient clipping — prevents model collapse
             torch.nn.utils.clip_grad_norm_(
                 model.parameters(), max_norm=1.0
             )
-
             optimizer.step()
             epoch_train_losses.append(loss.item())
 
@@ -232,7 +183,6 @@ def train_model(
         train_losses.append(train_loss)
         val_losses.append(val_loss)
 
-        # save best model — based on validation loss only
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             torch.save(model.state_dict(), save_path)
@@ -242,7 +192,6 @@ def train_model(
                   f"Train loss: {train_loss:.4f} | "
                   f"Val loss  : {val_loss:.4f}")
 
-    # load the best checkpoint
     model.load_state_dict(torch.load(save_path))
     print(f"Best validation loss: {best_val_loss:.4f}")
     return model, train_losses, val_losses
@@ -279,23 +228,18 @@ def evaluate_model(
     all_returns = np.concatenate(all_returns)
     all_days    = np.concatenate(all_days)
 
-    # compute daily portfolio returns
     daily_returns = []
     for day in np.unique(all_days):
         mask = all_days == day
         w = all_weights[mask]
         r = all_returns[mask]
-
-        # normalize: leverage constraint (|weights| sum to 1)
         abs_sum = np.abs(w).sum()
         if abs_sum > 0:
             w = w / abs_sum
-
         daily_returns.append((w * r).sum())
 
     daily_returns = np.array(daily_returns)
 
-    # annualized metrics
     mean   = daily_returns.mean() * 252
     vol    = daily_returns.std() * np.sqrt(252)
     sharpe = mean / vol if vol > 0 else 0
@@ -317,11 +261,7 @@ def sanity_check(
 ):
     """
     Checks whether model weights are suspiciously one-sided.
-
-    Healthy long-short strategy:
-        % long       ≈ 50%      (not always long or always short)
-        % short      ≈ 50%
-        % pos days   ≈ 50-60%   (not winning 80%+ of days)
+    Healthy: ~50% long, ~50% short, ~50-60% positive days.
     """
     dataset = ResidualWindowDataset(test_residuals, lookback=lookback)
     batches = make_day_batches(dataset, days_per_batch=125, shuffle=False)
@@ -361,20 +301,20 @@ if __name__ == "__main__":
     from src.factors.residuals import compute_residuals
     from src.backtest.report import compute_metrics, print_report
 
-    # --- detect device ---
+    # --- detect device (used for Fourier only) ---
     device = get_device()
 
     # --- load data ---
     tickers = get_sp500_tickers()
-    prices  = get_prices(tickers, start="2013-01-01", end="2016-12-31")
+    prices  = get_prices(tickers, start="2005-01-01", end="2024-12-31")
     raw_returns = get_returns(prices)
 
-    rf = get_risk_free_rate("2013-01-01", "2016-12-31")
+    rf = get_risk_free_rate("2005-01-01", "2024-12-31")
     rf.index = rf.index.to_timestamp()
     common = raw_returns.index.intersection(rf.index)
     excess_returns = raw_returns.loc[common].subtract(rf.loc[common], axis=0)
 
-    factors = get_ff_factors("2013-01-01", "2016-12-31", model="5factor")
+    factors = get_ff_factors("2005-01-01", "2024-12-31", model="5factor")
     factors.index = factors.index.to_timestamp()
     factors = factors[["Mkt-RF", "SMB", "HML", "RMW", "CMA"]]
 
@@ -401,21 +341,30 @@ if __name__ == "__main__":
 
     # ================================
     # MODEL 1 — Fourier + FFN
+    # Runs on MPS (fast, memory efficient)
     # ================================
     fourier_model = FourierFFN(lookback=30)
 
-    fourier_model, _, _ = train_model(
-        train_residuals=train_resid,
-        val_residuals=val_resid,
-        model=fourier_model,
-        device=device,
-        model_name="Fourier+FFN",
-        lookback=30,
-        n_epochs=100,
-        days_per_batch=125,
-        lr=0.001,
-        save_path="best_fourier.pt",
-    )
+    # check if already trained — skip if so
+    if os.path.exists("data/best_fourier.pt"):
+        print("\nFourier+FFN found on disk — loading saved model...")
+        fourier_model.load_state_dict(
+            torch.load("data/best_fourier.pt", map_location=device)
+        )
+        fourier_model = fourier_model.to(device)
+    else:
+        fourier_model, _, _ = train_model(
+            train_residuals=train_resid,
+            val_residuals=val_resid,
+            model=fourier_model,
+            device=device,
+            model_name="Fourier+FFN",
+            lookback=30,
+            n_epochs=100,
+            days_per_batch=125,
+            lr=0.001,
+            save_path="data/best_fourier.pt",
+        )
 
     fourier_returns = evaluate_model(
         fourier_model, test_resid,
@@ -427,7 +376,6 @@ if __name__ == "__main__":
         fourier_returns.mean() * 252 /
         (fourier_returns.std() * np.sqrt(252))
     )
-
     sanity_check(
         fourier_model, test_resid, fourier_returns,
         device=device, model_name="Fourier+FFN",
@@ -435,25 +383,31 @@ if __name__ == "__main__":
 
     # ================================
     # MODEL 2 — CNN + Transformer
+    # Force CPU — avoids MPS 9GB memory cap
+    # CPU has full 16GB RAM, handles 125-day batches cleanly
+    # Estimated time: 2-3 hours
     # ================================
+    print("\nCNN+Transformer will train on CPU (avoids MPS memory limit)")
+    print("Estimated time: 2-3 hours — start before sleeping\n")
+
     cnn_model = CNNTransformer(lookback=30, D=8, Dsize=2, H=4)
 
     cnn_model, _, _ = train_model(
         train_residuals=train_resid,
         val_residuals=val_resid,
         model=cnn_model,
-        device=device,
+        device="cpu",              # force CPU regardless of MPS availability
         model_name="CNN+Transformer",
         lookback=30,
         n_epochs=100,
-        days_per_batch=125,
+        days_per_batch=125,        # matches paper exactly
         lr=0.001,
-        save_path="best_cnn.pt",
+        save_path="data/best_cnn.pt",
     )
 
     cnn_returns = evaluate_model(
         cnn_model, test_resid,
-        device=device,
+        device="cpu",
         model_name="CNN+Transformer",
         lookback=30,
     )
@@ -461,10 +415,9 @@ if __name__ == "__main__":
         cnn_returns.mean() * 252 /
         (cnn_returns.std() * np.sqrt(252))
     )
-
     sanity_check(
         cnn_model, test_resid, cnn_returns,
-        device=device, model_name="CNN+Transformer",
+        device="cpu", model_name="CNN+Transformer",
     )
 
     # ================================
