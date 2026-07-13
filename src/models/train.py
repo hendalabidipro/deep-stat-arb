@@ -23,7 +23,9 @@ import torch
 from src.models.dataset import ResidualWindowDataset
 from src.models.fourier_ffn import FourierFFN, sharpe_loss
 from src.models.cnn_transformer import CNNTransformer
-
+import os
+print(f"Working directory: {os.getcwd()}")
+os.makedirs("checkpoints", exist_ok=True)
 
 def get_device() -> str:
     """
@@ -363,7 +365,7 @@ if __name__ == "__main__":
             n_epochs=100,
             days_per_batch=125,
             lr=0.001,
-            save_path="data/best_fourier.pt",
+            save_path="checkpoints/best_fourier.pt",
         )
 
     fourier_returns = evaluate_model(
@@ -402,7 +404,7 @@ if __name__ == "__main__":
         n_epochs=100,
         days_per_batch=125,        # matches paper exactly
         lr=0.001,
-        save_path="data/best_cnn.pt",
+        save_path="checkpoints/best_cnn.pt",
     )
 
     cnn_returns = evaluate_model(
