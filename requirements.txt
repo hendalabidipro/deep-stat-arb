@@ -9,3 +9,4 @@ tqdm
 pandas-datareader
 yfinance
 torch
+nasdaq-data-link
