@@ -285,10 +285,9 @@ def get_universe_at_date(
 
 
 # ── main download function ────────────────────────────────────
-
 def download_sharadar_dataset(
-        start: str = "2005-01-01",
-        end: str   = "2024-12-31",
+        start: str = "1998-01-01",
+        end: str   = "2026-07-21",
         cache_dir: str = "data/sharadar",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
@@ -348,3 +347,22 @@ if __name__ == "__main__":
         end="2020-12-31",
     )
     print(f"\nTest prices shape: {test_prices.shape}")
+
+    # full download — run once, cached to disk
+    print("\n--- FULL DOWNLOAD ---")
+    print("Downloading all 1,504 tickers from 2005-2024...")
+    print("Expected time: 15-30 minutes")
+    print("Will be cached to data/sharadar/prices.parquet")
+
+    universe_full, prices_full = download_sharadar_dataset(
+        start = "1998-01-01" ,
+        end="2026-07-21",
+        cache_dir="data/sharadar",
+    )
+
+    print(f"\nFull download complete:")
+    print(f"  Tickers: {prices_full.shape[1]}")
+    print(f"  Trading days: {prices_full.shape[0]}")
+    print(f"  Date range: {prices_full.index[0].date()} "
+          f"to {prices_full.index[-1].date()}")
+    print(f"  Cached to: data/sharadar/prices.parquet")
