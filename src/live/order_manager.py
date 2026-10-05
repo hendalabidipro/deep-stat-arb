@@ -209,11 +209,11 @@ def send_orders(
                 contract = Stock(ticker, "SMART", "USD")
                 ib.qualifyContracts(contract)
 
-                # use market order for simplicity
-                # for live trading consider limit orders
-                order = MarketOrder(action, qty)
+                order=Order()
+                order.action = action
+                order.totalQuantity=qty
+                order.orderType="MOC" #Market On Close
                 order.tif = 'DAY'
-                order.outsideRth = False
                 trade = ib.placeOrder(contract, order)
                 orders_sent.append({
                     "ticker": ticker,
