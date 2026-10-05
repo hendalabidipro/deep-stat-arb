@@ -21,7 +21,7 @@ import math
 
 # ── configuration ─────────────────────────────────────────────
 PORTFOLIO_SIZE  = 500_000   # USD — strategy capital
-MIN_ORDER_VALUE = 100       # USD — ignore trades smaller than this
+MIN_ORDER_VALUE = 500       # USD — ignore trades smaller than this
 MAX_POSITION_PCT = 0.02     # 2% max per stock (risk limit)
 
 

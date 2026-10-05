@@ -11,6 +11,7 @@ import sys
 import numpy as np
 import pandas as pd
 import torch
+from sklearn.decomposition import PCA
 from datetime import datetime, timedelta
 
 PROJECT_ROOT = os.path.dirname(
@@ -19,11 +20,10 @@ PROJECT_ROOT = os.path.dirname(
 sys.path.insert(0, PROJECT_ROOT)
 
 from src.models.cnn_transformer import CNNTransformer
-from src.data.famafrench import get_ff_factors, get_risk_free_rate
+from src.data.famafrench import get_risk_free_rate
 
 LOOKBACK      = 30
 FACTOR_WINDOW = 30
-FACTOR_COLS   = ["Mkt-RF", "SMB", "HML", "RMW", "CMA"]
 
 # use window 5 model — trained on most recent data (2018-2021)
 # most relevant for current market conditions
@@ -107,23 +107,23 @@ def compute_signals(
     returns = prices.pct_change().dropna(how="all")
     rf = get_risk_free_rate(start, end)
     rf.index = rf.index.to_timestamp()
-    common = returns.index.intersection(rf.index)
-    excess = returns.loc[common].subtract(rf.loc[common], axis=0)
+
+    rf_aligned=  rf.reindex(returns.index).ffill().bfill()
+    excess = returns.subtract(rf_aligned, axis=0)
 
     # factors
-    factors = get_ff_factors(start, end, model="5factor")
-    factors.index = factors.index.to_timestamp()
-    factors = factors[FACTOR_COLS]
+    returns_filled = excess.fillna(0)
+    pca = PCA(n_components=5)
+    pca_loadings = pca.fit_transform(returns_filled)
+    factors = pd.DataFrame(
+        pca_loadings,
+        index=returns_filled.index,
+        columns=["PC1", "PC2", "PC3", "PC4", "PC5"]
+    )
 
     # residuals
     from src.factors.residuals import compute_residuals
     residuals = compute_residuals(excess, factors, window=FACTOR_WINDOW)
-    print(f"DEBUG prices shape: {prices.shape}")
-    print(f"DEBUG prices date range: {prices.index[0]} → {prices.index[-1]}")
-    print(f"DEBUG excess shape: {excess.shape}")
-    print(f"DEBUG factors shape: {factors.shape}")
-    print(f"DEBUG common dates: {len(common)}")
-    print(f"DEBUG residuals shape: {residuals.shape}")
     if len(residuals) < LOOKBACK + 1:
         raise ValueError(f"Not enough data: {len(residuals)} days")
 

@@ -93,8 +93,7 @@ def run_daily():
     for k, v in account_value.items():
         print(f"  {k}: ${v:,.2f}")
 
-    # ── step 3: load prices ───────────────────────────────────
-    # ── step 3: update and load prices ───────────────────────────
+
     print("\nStep 3: Updating prices from Sharadar...")
     from src.data.providers.sharadar_provider import (
         get_sharadar_tickers, get_sharadar_prices
