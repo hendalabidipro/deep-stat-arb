@@ -1,0 +1,32 @@
+# virtual environment
+.venv/
+
+# sensitive files
+.env
+nohup.out
+
+# data files (too large for GitHub)
+data/
+src/data/providers/data/
+
+# model checkpoints (large binary files)
+checkpoints/
+*.pt
+
+# logs
+logs/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# PyCharm
+.idea/
+
+# Mac
+.DS_Store
+
+# training log
+training_log.txt
