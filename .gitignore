@@ -30,3 +30,15 @@ __pycache__/
 
 # training log
 training_log.txt
+
+.env
+.env.*
+!.env.example
+.idea/
+logs/
+checkpoints/
+*.pt
+*.parquet
+__pycache__/
+*.pyc
+training_log.txt
